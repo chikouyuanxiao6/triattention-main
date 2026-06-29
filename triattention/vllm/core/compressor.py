@@ -57,6 +57,7 @@ class TriAttentionCompressor:
 
         # Frequency scaling factors
         self.freq_scale_sq: Optional[torch.Tensor] = None
+        self._layer_idx_to_freq_scale_pos: dict[int, int] = {}
 
         # Precomputed offsets for scoring
         self.offsets: Optional[torch.Tensor] = None
@@ -197,27 +198,32 @@ class TriAttentionCompressor:
         """Precompute frequency scaling factors from stats.
 
         This extracts freq_scale_sq from head_stats for efficient scoring.
-        Shape: [num_layers, num_kv_heads, freq_count]
+        Uses sorted layer keys so position indices map correctly into the tensor,
+        even when head_stats keys are non-consecutive global layer indices
+        (e.g. Qwen3.5 hybrid models where only full_attention layers have stats).
+        Shape: [num_available_layers, num_kv_heads, freq_count]
         """
-        num_layers = self.config.num_layers
+        sorted_layer_keys = sorted(self.head_stats.keys())
+        num_available_layers = len(sorted_layer_keys)
         num_kv_heads = self.config.num_kv_heads
         freq_count = self.config.head_dim // 2
 
-        # Allocate freq_scale_sq tensor
+        self._layer_idx_to_freq_scale_pos: dict[int, int] = {}
+        for pos, global_idx in enumerate(sorted_layer_keys):
+            self._layer_idx_to_freq_scale_pos[global_idx] = pos
+
         self.freq_scale_sq = torch.zeros(
-            num_layers,
+            num_available_layers,
             num_kv_heads,
             freq_count,
             device=self.config.device,
             dtype=self.config.compute_dtype,
         )
 
-        # Fill from head_stats
-        for layer_idx in range(num_layers):
-            if layer_idx in self.head_stats:
-                layer_data = self.head_stats[layer_idx]
-                if "freq_scale_sq" in layer_data:
-                    self.freq_scale_sq[layer_idx] = layer_data["freq_scale_sq"]
+        for pos, global_idx in enumerate(sorted_layer_keys):
+            layer_data = self.head_stats[global_idx]
+            if "freq_scale_sq" in layer_data:
+                self.freq_scale_sq[pos] = layer_data["freq_scale_sq"]
 
     def _init_offsets(self):
         """Initialize scoring offsets.
@@ -377,7 +383,7 @@ class TriAttentionCompressor:
             head_stats=layer_stats,
             omega=self.omega,
             offsets=self.offsets,
-            freq_scale_sq=self.freq_scale_sq[layer_idx],
+            freq_scale_sq=self.freq_scale_sq[self._layer_idx_to_freq_scale_pos[layer_idx]],
             config=self.config,
             round_start=round_start,
             trig_cache=self.trig_cache,

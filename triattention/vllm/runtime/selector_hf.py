@@ -325,6 +325,7 @@ def build_triattention_selector(
     compressor = TriAttentionCompressor(tri_cfg)
     available_layers_sorted: tuple[int, ...] | None = None
     available_layers_set: set[int] | None = None
+    available_layers_pos_map: dict[int, int] | None = None
     def _resolve_effective_recent_count(total_tokens: int) -> int:
         if total_tokens <= 0 or config.window_size <= 0:
             return 0
@@ -339,15 +340,17 @@ def build_triattention_selector(
     def _resolve_layer_idx_for_stats(layer_idx: int) -> int:
         nonlocal available_layers_sorted
         nonlocal available_layers_set
+        nonlocal available_layers_pos_map
         compressor._lazy_init()
         if available_layers_sorted is None or available_layers_set is None:
             available_layers_sorted = tuple(sorted(compressor.head_stats.keys()))
             available_layers_set = set(available_layers_sorted)
+            available_layers_pos_map = {k: i for i, k in enumerate(available_layers_sorted)}
         if not available_layers_sorted:
             raise RuntimeError("empty_head_stats")
-        if layer_idx in available_layers_set:
-            return layer_idx
-        return available_layers_sorted[layer_idx % len(available_layers_sorted)]
+        if layer_idx in available_layers_pos_map:
+            return available_layers_pos_map[layer_idx]
+        return layer_idx % len(available_layers_sorted)
 
     reduced_head_stats_cache: dict[tuple[Any, ...], tuple[dict[str, torch.Tensor], torch.Tensor]] = {}
     tp_sliced_head_stats_cache: dict[tuple[int, int, int, int], tuple[dict[str, torch.Tensor], torch.Tensor]] = {}
@@ -512,7 +515,8 @@ def build_triattention_selector(
         runtime_heads: int,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, bool, int]:
         resolved_layer_idx = _resolve_layer_idx_for_stats(layer_idx)
-        layer_head_stats = compressor.head_stats[resolved_layer_idx]
+        global_layer_idx = available_layers_sorted[resolved_layer_idx]
+        layer_head_stats = compressor.head_stats[global_layer_idx]
         layer_freq_scale_sq = compressor.freq_scale_sq[resolved_layer_idx]
         layer_head_stats, layer_freq_scale_sq = _slice_tensor_parallel_layer_stats(
             resolved_layer_idx=resolved_layer_idx,
