@@ -366,13 +366,39 @@ def build_triattention_selector(
             return kv_cache[0]
         raise RuntimeError(f"unsupported_kv_cache_ref:{type(kv_cache).__name__}")
 
+    def _is_mla_kv_cache(kv_cache: Any) -> bool:
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 3:
+            return True
+        if isinstance(kv_cache, (list, tuple)) and len(kv_cache) >= 2:
+            if isinstance(kv_cache[0], torch.Tensor) and kv_cache[0].ndim == 3:
+                return True
+            if (
+                isinstance(kv_cache[0], torch.Tensor)
+                and isinstance(kv_cache[1], torch.Tensor)
+                and kv_cache[0].ndim == 4
+                and kv_cache[1].ndim == 4
+                and kv_cache[0].shape[0] == kv_cache[1].shape[0]
+                and kv_cache[0].shape[1] == kv_cache[1].shape[1]
+                and kv_cache[0].shape[2] == kv_cache[1].shape[2]
+                and kv_cache[0].shape[3] != kv_cache[1].shape[3]
+            ):
+                return True
+        return False
+
     def _kv_cache_num_heads(kv_cache: Any) -> int:
+        if _is_mla_kv_cache(kv_cache):
+            return 1
         key_tensor = _kv_cache_key_tensor(kv_cache)
         if key_tensor.ndim == 4:
             return int(key_tensor.shape[2])
         if key_tensor.ndim == 5:
             return int(key_tensor.shape[3])
+        if key_tensor.ndim == 3:
+            return 1
         raise RuntimeError(f"unsupported_kv_cache_rank:{key_tensor.ndim}")
+
+    def _compute_mla_magnitude_scores(keys_dense: torch.Tensor) -> torch.Tensor:
+        return keys_dense.to(dtype=torch.float32).norm(dim=-1)[0]
 
     def _kv_cache_device(kv_cache: Any) -> torch.device:
         return _kv_cache_key_tensor(kv_cache).device
@@ -481,6 +507,16 @@ def build_triattention_selector(
         protect_prefill: bool,
     ) -> torch.Tensor:
         runtime_heads = int(keys_dense.shape[1])
+        if runtime_heads == 1 and int(keys_dense.shape[-1]) != int(compressor.config.head_dim or 0):
+            scores = _compute_mla_magnitude_scores(keys_dense).unsqueeze(0)
+            return _finalize_layer_scores(
+                scores=scores,
+                runtime_heads=runtime_heads,
+                use_hf_group_max=False,
+                group_size=1,
+                prefill_len=prefill_len,
+                protect_prefill=protect_prefill,
+            )
         (
             score_head_stats,
             score_freq_scale_sq,
@@ -670,15 +706,24 @@ def build_triattention_selector(
         protect_prefill: bool,
     ) -> torch.Tensor:
         runtime_heads = _kv_cache_num_heads(kv_cache)
-        (
-            score_head_stats,
-            score_freq_scale_sq,
-            use_hf_group_max,
-            group_size,
-        ) = _resolve_layer_score_inputs(
-            layer_idx=layer_idx,
-            runtime_heads=runtime_heads,
-        )
+        is_mla = _is_mla_kv_cache(kv_cache)
+        if is_mla:
+            score_head_stats = {}
+            score_freq_scale_sq = torch.zeros(
+                (runtime_heads, 1), device=_kv_cache_device(kv_cache), dtype=torch.float32,
+            )
+            use_hf_group_max = False
+            group_size = 1
+        else:
+            (
+                score_head_stats,
+                score_freq_scale_sq,
+                use_hf_group_max,
+                group_size,
+            ) = _resolve_layer_score_inputs(
+                layer_idx=layer_idx,
+                runtime_heads=runtime_heads,
+            )
         chunk_tokens = _score_chunk_tokens(block_size, total_tokens)
         chunks: list[torch.Tensor] = []
         start = 0
@@ -691,14 +736,17 @@ def build_triattention_selector(
                 start_token=start,
                 num_tokens=curr_tokens,
             )
-            chunk_scores = _compute_layer_scores_raw(
-                keys_dense=keys_chunk,
-                score_head_stats=score_head_stats,
-                score_freq_scale_sq=score_freq_scale_sq,
-                use_hf_group_max=use_hf_group_max,
-                group_size=group_size,
-                round_start=round_start,
-            )
+            if is_mla:
+                chunk_scores = _compute_mla_magnitude_scores(keys_chunk).unsqueeze(0)
+            else:
+                chunk_scores = _compute_layer_scores_raw(
+                    keys_dense=keys_chunk,
+                    score_head_stats=score_head_stats,
+                    score_freq_scale_sq=score_freq_scale_sq,
+                    use_hf_group_max=use_hf_group_max,
+                    group_size=group_size,
+                    round_start=round_start,
+                )
             chunks.append(chunk_scores)
             start += curr_tokens
         scores = torch.cat(chunks, dim=-1)
@@ -889,15 +937,24 @@ def build_triattention_selector(
         gid: int | None = None,
     ) -> dict[str, Any]:
         runtime_heads = _kv_cache_num_heads(kv_cache)
-        (
-            score_head_stats,
-            score_freq_scale_sq,
-            use_hf_group_max,
-            group_size,
-        ) = _resolve_layer_score_inputs(
-            layer_idx=layer_idx,
-            runtime_heads=runtime_heads,
-        )
+        is_mla = _is_mla_kv_cache(kv_cache)
+        if is_mla:
+            score_head_stats = {}
+            score_freq_scale_sq = torch.zeros(
+                (runtime_heads, 1), device=_kv_cache_device(kv_cache), dtype=torch.float32,
+            )
+            use_hf_group_max = False
+            group_size = 1
+        else:
+            (
+                score_head_stats,
+                score_freq_scale_sq,
+                use_hf_group_max,
+                group_size,
+            ) = _resolve_layer_score_inputs(
+                layer_idx=layer_idx,
+                runtime_heads=runtime_heads,
+            )
         chunk_tokens = _score_chunk_tokens(block_size, total_tokens)
         _log_selector_scoring_enter(
             req_id=req_id,
@@ -942,14 +999,17 @@ def build_triattention_selector(
                     start_token=start,
                     num_tokens=curr_tokens,
                 )
-                raw_scores = _compute_layer_scores_raw(
-                    keys_dense=keys_chunk,
-                    score_head_stats=score_head_stats,
-                    score_freq_scale_sq=score_freq_scale_sq,
-                    use_hf_group_max=use_hf_group_max,
-                    group_size=group_size,
-                    round_start=round_start,
-                )[0]
+                if is_mla:
+                    raw_scores = _compute_mla_magnitude_scores(keys_chunk)
+                else:
+                    raw_scores = _compute_layer_scores_raw(
+                        keys_dense=keys_chunk,
+                        score_head_stats=score_head_stats,
+                        score_freq_scale_sq=score_freq_scale_sq,
+                        use_hf_group_max=use_hf_group_max,
+                        group_size=group_size,
+                        round_start=round_start,
+                    )[0]
                 raw_chunk_scores_cache.append(raw_scores)
                 raw_fp32 = raw_scores.to(dtype=torch.float32)
                 chunk_sum = raw_fp32.sum(dim=-1)
@@ -1010,14 +1070,17 @@ def build_triattention_selector(
                     start_token=start,
                     num_tokens=curr_tokens,
                 )
-                chunk_scores = _compute_layer_scores_raw(
-                    keys_dense=keys_chunk,
-                    score_head_stats=score_head_stats,
-                    score_freq_scale_sq=score_freq_scale_sq,
-                    use_hf_group_max=use_hf_group_max,
-                    group_size=group_size,
-                    round_start=round_start,
-                )
+                if is_mla:
+                    chunk_scores = _compute_mla_magnitude_scores(keys_chunk).unsqueeze(0)
+                else:
+                    chunk_scores = _compute_layer_scores_raw(
+                        keys_dense=keys_chunk,
+                        score_head_stats=score_head_stats,
+                        score_freq_scale_sq=score_freq_scale_sq,
+                        use_hf_group_max=use_hf_group_max,
+                        group_size=group_size,
+                        round_start=round_start,
+                    )
             if norm_stats is not None:
                 mean, std_safe = norm_stats
                 chunk_scores = (
@@ -1389,15 +1452,24 @@ def build_triattention_selector(
             prepared_layers: list[dict[str, Any]] = []
             for layer_idx, kv_cache, block_ids, layer_block_size in layer_entries:
                 runtime_heads = _kv_cache_num_heads(kv_cache)
-                (
-                    score_head_stats,
-                    score_freq_scale_sq,
-                    use_hf_group_max,
-                    group_size,
-                ) = _resolve_layer_score_inputs(
-                    layer_idx=layer_idx,
-                    runtime_heads=runtime_heads,
-                )
+                entry_is_mla = _is_mla_kv_cache(kv_cache)
+                if entry_is_mla:
+                    score_head_stats = {}
+                    score_freq_scale_sq = torch.zeros(
+                        (runtime_heads, 1), device=_kv_cache_device(kv_cache), dtype=torch.float32,
+                    )
+                    use_hf_group_max = False
+                    group_size = 1
+                else:
+                    (
+                        score_head_stats,
+                        score_freq_scale_sq,
+                        use_hf_group_max,
+                        group_size,
+                    ) = _resolve_layer_score_inputs(
+                        layer_idx=layer_idx,
+                        runtime_heads=runtime_heads,
+                    )
                 prepared_layers.append(
                     {
                         "layer_idx": layer_idx,
@@ -1409,6 +1481,7 @@ def build_triattention_selector(
                         "score_freq_scale_sq": score_freq_scale_sq,
                         "use_hf_group_max": use_hf_group_max,
                         "group_size": group_size,
+                        "is_mla": entry_is_mla,
                     }
                 )
 
@@ -1446,14 +1519,17 @@ def build_triattention_selector(
                             start_token=start,
                             num_tokens=curr_tokens,
                         )
-                        raw_scores = _compute_layer_scores_raw(
-                            keys_dense=keys_chunk,
-                            score_head_stats=entry["score_head_stats"],
-                            score_freq_scale_sq=entry["score_freq_scale_sq"],
-                            use_hf_group_max=entry["use_hf_group_max"],
-                            group_size=entry["group_size"],
-                            round_start=round_start,
-                        )[0]
+                        if entry.get("is_mla", False):
+                            raw_scores = _compute_mla_magnitude_scores(keys_chunk)
+                        else:
+                            raw_scores = _compute_layer_scores_raw(
+                                keys_dense=keys_chunk,
+                                score_head_stats=entry["score_head_stats"],
+                                score_freq_scale_sq=entry["score_freq_scale_sq"],
+                                use_hf_group_max=entry["use_hf_group_max"],
+                                group_size=entry["group_size"],
+                                round_start=round_start,
+                            )[0]
                         layer_raw_scores.append(raw_scores)
                         raw_fp32 = raw_scores.to(dtype=torch.float32)
                         chunk_sum = raw_fp32.sum(dim=-1)
@@ -1525,14 +1601,17 @@ def build_triattention_selector(
                             start_token=start,
                             num_tokens=curr_tokens,
                         )
-                        chunk_scores = _compute_layer_scores_raw(
-                            keys_dense=keys_chunk,
-                            score_head_stats=entry["score_head_stats"],
-                            score_freq_scale_sq=entry["score_freq_scale_sq"],
-                            use_hf_group_max=entry["use_hf_group_max"],
-                            group_size=entry["group_size"],
-                            round_start=round_start,
-                        )
+                        if entry.get("is_mla", False):
+                            chunk_scores = _compute_mla_magnitude_scores(keys_chunk).unsqueeze(0)
+                        else:
+                            chunk_scores = _compute_layer_scores_raw(
+                                keys_dense=keys_chunk,
+                                score_head_stats=entry["score_head_stats"],
+                                score_freq_scale_sq=entry["score_freq_scale_sq"],
+                                use_hf_group_max=entry["use_hf_group_max"],
+                                group_size=entry["group_size"],
+                                round_start=round_start,
+                            )
                     if config.sparse_normalize_scores:
                         mean, std_safe = norm_stats[layer_pos] or (None, None)
                         if mean is None or std_safe is None:

@@ -103,6 +103,9 @@ def _split_kv_axes(kv_cache: Any) -> tuple[torch.Tensor, torch.Tensor]:
             raise ValueError(
                 "Unsupported split KV layout: key/value entries must be tensors"
             )
+        if key_cache.ndim == 3 and value_cache.ndim == 3:
+            key_cache = key_cache.unsqueeze(2)
+            value_cache = value_cache.unsqueeze(2)
         if key_cache.ndim != 4 or value_cache.ndim != 4:
             raise ValueError(
                 "Unsupported split KV layout: expected key/value tensors with "
@@ -110,6 +113,9 @@ def _split_kv_axes(kv_cache: Any) -> tuple[torch.Tensor, torch.Tensor]:
                 f"{tuple(key_cache.shape)} and {tuple(value_cache.shape)}"
             )
         return key_cache, value_cache
+
+    if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 3:
+        return kv_cache.unsqueeze(2), kv_cache.unsqueeze(2)
 
     if kv_cache.ndim != 5:
         raise ValueError(f"Unsupported kv_cache ndim={kv_cache.ndim}, expect 5")
